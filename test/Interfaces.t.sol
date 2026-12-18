@@ -37,7 +37,7 @@ contract InterfacesTest is Test {
         assertEq(type(IERC721TL).interfaceId, bytes4(0xd294c531)); // frozen
         assertEq(type(IERC721TLSupply).interfaceId, bytes4(0x62b7a7e8));
         assertEq(type(IERC721TLRendering).interfaceId, bytes4(0xe1eaebb3));
-        assertEq(type(IERC7160TL).interfaceId, bytes4(0x2ccc09f4));
+        assertEq(type(IERC7160TL).interfaceId, bytes4(0x620380f9));
         assertEq(type(IERC7160).interfaceId, bytes4(0x06e1bc5b));
         assertEq(type(IMutableMetadata).interfaceId, bytes4(0xa5edeaad));
     }
@@ -106,12 +106,19 @@ contract InterfacesTest is Test {
         m.addTokenUris(1, uris);
         m.addTokenUris(uris);
         m.addCollectionUri("folder");
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = 1;
+        m.addTokenUris(ids, "base");
+        m.addFolderUri(ids, "group");
         m.updateSharedUri(0, "a2");
         m.updateTokenUri(1, 1, "a3");
         m.setUnpinnedFloatState(true);
         assertEq(m.MAX_TOKEN_URIS(), 500);
-        assertEq(m.MAX_SHARED_URIS(), 500);
+        assertEq(m.MAX_COLLECTION_URIS(), 500);
+        assertEq(m.MAX_TOKEN_GROUP_URIS(), 500);
         (, string[] memory got,) = erc7160.tokenURIs(1);
-        assertEq(got.length, 6);
+        assertEq(got.length, 8);
+        assertEq(got[6], "base/0");
+        assertEq(got[7], "group/1");
     }
 }

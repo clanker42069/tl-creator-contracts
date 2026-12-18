@@ -27,10 +27,13 @@ import {IERC7160TL} from "./IERC7160TL.sol";
 ///        index 0: the uri set at mint (per-token uri or batch base uri / offset)
 ///        then the token's own entries and every shared entry that covers the token, merged in the order they were added.
 ///      Own entries are per-token uris. Shared entries live in one append-only log and cover ALL tokens, a RANGE of
-///      token ids, or a SET of token ids (bitmap). A shared entry with appendId returns uri/tokenId (folder).
+///      token ids, or a SET of token ids (bitmap). A shared entry returns its uri as-is, uri/tokenId, or
+///      uri/(tokenId - first token id of its RANGE), depending on its append mode.
 ///      Own entries record the shared log length when they were added, which is what orders the merge.
 ///      Everything is append-only, so a uri's index never changes. Pins store a stable reference (own index or
 ///      shared entry id) rather than a merged position.
+///      ALL entries also cover tokens minted after them. When floating, a token shows the latest entry added after it
+///      was minted, or its mint uri if there is none.
 /// @author mpeyfuss
 /// @custom:version 4.2.0
 contract ERC7160TL is
@@ -59,12 +62,12 @@ contract ERC7160TL is
     }
 
     /// @dev Struct for an entry in the shared metadata log
-    /// @dev scope, appendId, fromTokenId and toTokenId pack into a single slot
+    /// @dev scope, appendMode, fromTokenId and toTokenId pack into a single slot
     struct SharedEntry {
         uint8 scope; // SCOPE_ALL, SCOPE_RANGE, or SCOPE_SET
-        bool appendId; // if true the uri for a token is uri/tokenId (folder)
-        uint112 fromTokenId; // RANGE only
-        uint112 toTokenId; // RANGE only
+        uint8 appendMode; // APPEND_NONE (uri as-is), APPEND_TOKEN_ID (uri/tokenId), or APPEND_INDEX (uri/(tokenId - fromTokenId))
+        uint112 fromTokenId; // RANGE: first token id covered
+        uint112 toTokenId; // RANGE: last token id covered. ALL: totalMinted when the entry was added
         string uri;
     }
 
@@ -90,10 +93,14 @@ contract ERC7160TL is
 
     string public constant VERSION = "4.2.0";
     uint256 public constant MAX_TOKEN_URIS = 500; // max own entries per token
-    uint256 public constant MAX_SHARED_URIS = 500; // max entries in the shared log
+    uint256 public constant MAX_COLLECTION_URIS = 500; // max collection-wide (ALL) entries in the shared log
+    uint256 public constant MAX_TOKEN_GROUP_URIS = 500; // max token group (RANGE or SET) entries in the shared log
     uint8 private constant SCOPE_ALL = 0;
     uint8 private constant SCOPE_RANGE = 1;
     uint8 private constant SCOPE_SET = 2;
+    uint8 private constant APPEND_NONE = 0;
+    uint8 private constant APPEND_TOKEN_ID = 1;
+    uint8 private constant APPEND_INDEX = 2;
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
     bytes32 public constant APPROVED_MINT_CONTRACT = keccak256("APPROVED_MINT_CONTRACT");
     uint256 private _counter; // token ids
@@ -109,6 +116,8 @@ contract ERC7160TL is
     BatchMint[] private _batchMints; // dynamic array for batch mints
     SharedEntry[] private _sharedEntries; // append-only shared metadata log
     mapping(uint256 => mapping(uint256 => uint256)) private _sharedSets; // entry id => word => token bitmap (SET scope)
+    uint256 private _numCollectionUris; // number of ALL entries in the shared log
+    uint256 private _numTokenGroupUris; // number of RANGE and SET entries in the shared log
 
     /////////////////////////////////////////////////////////////////////
     // Custom Errors
@@ -123,8 +132,11 @@ contract ERC7160TL is
     /// @dev Token already has MAX_TOKEN_URIS own entries
     error TooManyTokenURIs();
 
-    /// @dev Shared log already has MAX_SHARED_URIS entries
-    error TooManySharedURIs();
+    /// @dev Shared log already has MAX_COLLECTION_URIS collection-wide (ALL) entries
+    error TooManyCollectionURIs();
+
+    /// @dev Shared log already has MAX_TOKEN_GROUP_URIS token group (RANGE or SET) entries
+    error TooManyTokenGroupURIs();
 
     /// @dev Index points to a shared entry, which must be updated with updateSharedUri
     error CannotUpdateSharedURI();
@@ -370,7 +382,8 @@ contract ERC7160TL is
     /////////////////////////////////////////////////////////////////////
 
     /// @notice Function to change the unpinned display state
-    /// @dev floating means that the last item in the tokenUris array will be returned from `tokenUri`
+    /// @dev floating means that the last item in the tokenUris array will be returned from `tokenUri`,
+    ///      unless that item is a collection-wide entry added before the token was minted (then the mint uri)
     /// @dev if not floating, the first item in the tokenUris array is returned
     /// @param float Bool indicating whether to float or not
     function setUnpinnedFloatState(bool float) external onlyRoleOrOwner(ADMIN_ROLE) {
@@ -378,49 +391,64 @@ contract ERC7160TL is
         emit BatchMetadataUpdate(1, _counter);
     }
 
-    /// @notice Function to add a uri to one token, or a folder uri shared by many tokens
-    /// @dev One token id: appends an own entry to that token, used as-is.
-    ///      Many token ids: appends ONE shared entry with appendId, so each token resolves to uri/tokenId (folder).
-    ///      Consecutive ascending token ids are stored as a RANGE, anything else as a SET bitmap.
-    ///      For many token ids, each id only has to have been minted (0 < id <= totalMinted); burned ids don't revert.
-    /// @dev No trailing slash on the uri when passing many token ids
+    /// @notice Function to add token uris from a folder
+    /// @dev The token at position i in `tokenIds` gets the uri baseUri/i (its folder index), so file names in the folder
+    ///      start at 0 and follow the order of `tokenIds`. This matches the behavior of earlier versions.
+    ///      When the owner or an admin passes consecutive ascending token ids, the uris are stored as ONE shared RANGE
+    ///      entry, which costs the same for any batch size. Otherwise each token gets its own entry.
+    /// @dev No trailing slash on the base uri
     /// @dev Must be called by contract owner, admin, or approved mint contract
     /// @param tokenIds Array of token ids that get metadata added to them
-    /// @param uri The uri (one token) or folder base uri (many tokens)
-    function addTokenUris(uint256[] calldata tokenIds, string calldata uri) external {
+    /// @param baseUri The base uri of a folder containing metadata - file names start at 0 and increase monotonically
+    function addTokenUris(uint256[] calldata tokenIds, string calldata baseUri) external {
         _checkMetadataAdder();
-        if (bytes(uri).length == 0) revert EmptyTokenURI();
+        if (bytes(baseUri).length == 0) revert EmptyTokenURI();
         uint256 numTokens = tokenIds.length;
         if (numTokens == 0) revert NoTokensSpecified();
 
-        // single token -> own entry
-        if (numTokens == 1) {
-            uint256 tokenId = tokenIds[0];
-            _requireExists(tokenId);
-            MultiMetadata storage m = _multiMetadatas[tokenId];
-            uint256 ownIndex = m.sharedLens.length;
-            if (ownIndex >= MAX_TOKEN_URIS) revert TooManyTokenURIs();
-            m.sharedLens.push(uint32(_sharedEntries.length));
-            m.uris[ownIndex] = uri;
-            emit MetadataUpdate(tokenId);
+        // consecutive ascending ids from the owner or an admin -> one shared RANGE entry resolving to baseUri/(tokenId - first)
+        if (numTokens > 1 && _isOwnerOrAdmin() && _isConsecutive(tokenIds)) {
+            uint256 first = tokenIds[0];
+            uint256 last = tokenIds[numTokens - 1];
+            // minted-id check only (no ownership lookups): covering a burned token is harmless since it can't be read
+            if (first == 0 || last > _counter) revert TokenDoesntExist();
+            _pushSharedEntry(SCOPE_RANGE, APPEND_INDEX, baseUri, first, last);
+            emit BatchMetadataUpdate(first, last);
             return;
         }
 
-        // many tokens -> one shared folder entry
-        uint256 first = tokenIds[0];
-        uint256 last = tokenIds[numTokens - 1];
+        // otherwise -> one own entry per token
+        for (uint256 i = 0; i < numTokens; ++i) {
+            uint256 tokenId = tokenIds[i];
+            _requireExists(tokenId);
+            _pushOwnUri(tokenId, string(abi.encodePacked(baseUri, "/", i.toString())));
+            emit MetadataUpdate(tokenId);
+        }
+    }
+
+    /// @notice Function to add a folder uri for a group of tokens, where each token resolves to baseUri/tokenId
+    /// @dev Appends ONE shared entry. Consecutive ascending token ids are stored as a RANGE, anything else as a SET bitmap.
+    ///      Each id only has to have been minted (0 < id <= totalMinted); burned ids don't revert.
+    /// @dev Requires owner or admin
+    /// @dev No trailing slash on the base uri
+    /// @param tokenIds Array of token ids that get the folder uri
+    /// @param baseUri The folder base uri
+    function addFolderUri(uint256[] calldata tokenIds, string calldata baseUri) external onlyRoleOrOwner(ADMIN_ROLE) {
+        if (bytes(baseUri).length == 0) revert EmptyTokenURI();
+        uint256 numTokens = tokenIds.length;
+        if (numTokens == 0) revert NoTokensSpecified();
         uint256 counter = _counter;
-        bool isRange = true;
         for (uint256 i = 0; i < numTokens; ++i) {
             // minted-id check only (no ownership lookups): covering a burned token is harmless since it can't be read
             if (tokenIds[i] == 0 || tokenIds[i] > counter) revert TokenDoesntExist();
-            if (tokenIds[i] != first + i) isRange = false;
         }
-        if (isRange) {
-            _pushSharedEntry(SCOPE_RANGE, true, uri, first, last);
+        if (_isConsecutive(tokenIds)) {
+            uint256 first = tokenIds[0];
+            uint256 last = tokenIds[numTokens - 1];
+            _pushSharedEntry(SCOPE_RANGE, APPEND_TOKEN_ID, baseUri, first, last);
             emit BatchMetadataUpdate(first, last);
         } else {
-            uint256 entryId = _pushSharedEntry(SCOPE_SET, true, uri, 0, 0);
+            uint256 entryId = _pushSharedEntry(SCOPE_SET, APPEND_TOKEN_ID, baseUri, 0, 0);
             mapping(uint256 => uint256) storage bitmap = _sharedSets[entryId];
             for (uint256 i = 0; i < numTokens; ++i) {
                 uint256 tokenId = tokenIds[i];
@@ -431,15 +459,16 @@ contract ERC7160TL is
     }
 
     /// @notice Function to add uris shared by every token (collection-wide, e.g. editions)
-    /// @dev Each uri is appended to the shared log as an ALL entry, used as-is
-    /// @dev Must be called by contract owner, admin, or approved mint contract
+    /// @dev Each uri is appended to the shared log as an ALL entry, used as-is.
+    ///      ALL entries also cover tokens minted later.
+    /// @dev Requires owner or admin
     /// @param tokenUris Array of token uris to add
-    function addTokenUris(string[] calldata tokenUris) external {
-        _checkMetadataAdder();
+    function addTokenUris(string[] calldata tokenUris) external onlyRoleOrOwner(ADMIN_ROLE) {
         if (tokenUris.length == 0) revert EmptyTokenURIs();
+        uint256 counter = _counter;
         for (uint256 i = 0; i < tokenUris.length; ++i) {
             if (bytes(tokenUris[i]).length == 0) revert EmptyTokenURI();
-            _pushSharedEntry(SCOPE_ALL, false, tokenUris[i], 0, 0);
+            _pushSharedEntry(SCOPE_ALL, APPEND_NONE, tokenUris[i], 0, counter);
         }
         _emitAllMetadataUpdate();
     }
@@ -468,13 +497,13 @@ contract ERC7160TL is
     }
 
     /// @notice Function to add a folder uri for every token (each token resolves to baseUri/tokenId)
-    /// @dev Must be called by contract owner, admin, or approved mint contract
+    /// @dev ALL entries also cover tokens minted later
+    /// @dev Requires owner or admin
     /// @dev No trailing slash on the base uri
     /// @param baseUri The folder base uri
-    function addCollectionUri(string calldata baseUri) external {
-        _checkMetadataAdder();
+    function addCollectionUri(string calldata baseUri) external onlyRoleOrOwner(ADMIN_ROLE) {
         if (bytes(baseUri).length == 0) revert EmptyTokenURI();
-        _pushSharedEntry(SCOPE_ALL, true, baseUri, 0, 0);
+        _pushSharedEntry(SCOPE_ALL, APPEND_TOKEN_ID, baseUri, 0, _counter);
         _emitAllMetadataUpdate();
     }
 
@@ -500,7 +529,7 @@ contract ERC7160TL is
         emit MetadataUpdate(tokenId);
     }
 
-    /// @notice Function to update a shared entry's uri (scope and appendId are unchanged)
+    /// @notice Function to update a shared entry's uri (scope and append mode are unchanged)
     /// @dev Requires owner or admin
     /// @param entryId The shared entry id (see SharedUriAdded)
     /// @param newUri The new uri
@@ -535,21 +564,29 @@ contract ERC7160TL is
         uint256 pinKey = _pinKey(m.pinnedShared, m.pinRef);
 
         // merge own entries and covering shared entries chronologically
-        uint256 i = 0;
-        uint256 k = 0;
-        for (uint256 pos = 1; pos < uris.length; ++pos) {
-            uint256 key;
-            if (k == numCovering || (i < numOwn && m.sharedLens[i] <= covering[k])) {
-                uris[pos] = m.uris[i];
-                key = _pinKey(false, ++i);
-            } else {
-                uris[pos] = _getSharedUri(covering[k], tokenId);
-                key = _pinKey(true, covering[k++]);
+        {
+            uint256 i = 0;
+            uint256 k = 0;
+            for (uint256 pos = 1; pos < uris.length; ++pos) {
+                uint256 key;
+                if (k == numCovering || (i < numOwn && m.sharedLens[i] <= covering[k])) {
+                    uris[pos] = m.uris[i];
+                    key = _pinKey(false, ++i);
+                } else {
+                    uris[pos] = _getSharedUri(covering[k], tokenId);
+                    key = _pinKey(true, covering[k++]);
+                }
+                if (pinned && key == pinKey) index = pos;
             }
-            if (pinned && key == pinKey) index = pos;
         }
 
-        if (!pinned && floatWhenUnpinned) index = uris.length - 1;
+        // floating -> the last entry, unless it was added before the token was minted (then the mint uri)
+        // own entries are always added after mint; the last entry is shared if it's not after the last own entry
+        if (!pinned && floatWhenUnpinned && uris.length > 1) {
+            bool lastIsShared =
+                numCovering > 0 && (numOwn == 0 || m.sharedLens[numOwn - 1] <= covering[numCovering - 1]);
+            if (!lastIsShared || _addedAfterMint(covering[numCovering - 1], tokenId)) index = uris.length - 1;
+        }
     }
 
     /// @inheritdoc IERC7160
@@ -598,11 +635,15 @@ contract ERC7160TL is
         // not floating -> mint uri
         if (!floatWhenUnpinned) return _getMintedMetadataUri(tokenId);
 
-        // floating -> latest of (last own entry, last covering shared entry added after it)
+        // floating -> latest of (last own entry, last covering shared entry added after it and after the mint)
         uint256 numOwn = m.sharedLens.length;
         uint256 lastOwnSharedLen = numOwn == 0 ? 0 : m.sharedLens[numOwn - 1];
         for (uint256 j = _sharedEntries.length; j > lastOwnSharedLen; --j) {
-            if (_covers(j - 1, tokenId)) return _getSharedUri(j - 1, tokenId);
+            uint256 entryId = j - 1;
+            if (!_covers(entryId, tokenId)) continue;
+            // entries are in time order, so once one predates the mint, every earlier one does too
+            if (!_addedAfterMint(entryId, tokenId)) break;
+            return _getSharedUri(entryId, tokenId);
         }
         return _getOwnUri(tokenId, numOwn);
     }
@@ -838,16 +879,35 @@ contract ERC7160TL is
         if (!_exists(tokenId)) revert TokenDoesntExist();
     }
 
+    /// @notice internal function to append an own entry to a token
+    function _pushOwnUri(uint256 tokenId, string memory uri) internal {
+        MultiMetadata storage m = _multiMetadatas[tokenId];
+        uint256 ownIndex = m.sharedLens.length;
+        if (ownIndex >= MAX_TOKEN_URIS) revert TooManyTokenURIs();
+        m.sharedLens.push(uint32(_sharedEntries.length));
+        m.uris[ownIndex] = uri;
+    }
+
     /// @notice internal function to append an entry to the shared log
-    function _pushSharedEntry(uint8 scope, bool appendId, string calldata uri, uint256 fromTokenId, uint256 toTokenId)
-        internal
-        returns (uint256 entryId)
-    {
+    /// @dev ALL entries and token group (RANGE or SET) entries have separate caps
+    function _pushSharedEntry(
+        uint8 scope,
+        uint8 appendMode,
+        string calldata uri,
+        uint256 fromTokenId,
+        uint256 toTokenId
+    ) internal returns (uint256 entryId) {
+        if (scope == SCOPE_ALL) {
+            if (_numCollectionUris >= MAX_COLLECTION_URIS) revert TooManyCollectionURIs();
+            ++_numCollectionUris;
+        } else {
+            if (_numTokenGroupUris >= MAX_TOKEN_GROUP_URIS) revert TooManyTokenGroupURIs();
+            ++_numTokenGroupUris;
+        }
         entryId = _sharedEntries.length;
-        if (entryId >= MAX_SHARED_URIS) revert TooManySharedURIs();
         // token ids are bounded by the mint counter, so they fit in uint112
-        _sharedEntries.push(SharedEntry(scope, appendId, uint112(fromTokenId), uint112(toTokenId), uri));
-        emit SharedUriAdded(entryId, scope, appendId);
+        _sharedEntries.push(SharedEntry(scope, appendMode, uint112(fromTokenId), uint112(toTokenId), uri));
+        emit SharedUriAdded(entryId, scope, appendMode);
     }
 
     /// @notice internal function to check if a shared entry covers a token
@@ -859,11 +919,30 @@ contract ERC7160TL is
         return (_sharedSets[entryId][tokenId >> 8] >> (tokenId & 0xff)) & 1 == 1;
     }
 
+    /// @notice internal function to check if a shared entry was added after a token was minted
+    /// @dev Only ALL entries can be added before a token is minted (RANGE and SET entries need minted ids).
+    ///      An ALL entry stores totalMinted at the time it was added in toTokenId.
+    function _addedAfterMint(uint256 entryId, uint256 tokenId) internal view returns (bool) {
+        SharedEntry storage entry = _sharedEntries[entryId];
+        return entry.scope != SCOPE_ALL || tokenId <= entry.toTokenId;
+    }
+
     /// @notice internal function to get a shared entry's uri for a token
     function _getSharedUri(uint256 entryId, uint256 tokenId) internal view returns (string memory) {
         SharedEntry storage entry = _sharedEntries[entryId];
-        if (entry.appendId) return string(abi.encodePacked(entry.uri, "/", tokenId.toString()));
-        return entry.uri;
+        uint8 appendMode = entry.appendMode;
+        if (appendMode == APPEND_NONE) return entry.uri;
+        uint256 suffix = appendMode == APPEND_TOKEN_ID ? tokenId : tokenId - entry.fromTokenId;
+        return string(abi.encodePacked(entry.uri, "/", suffix.toString()));
+    }
+
+    /// @notice internal function to check if token ids are consecutive and ascending
+    function _isConsecutive(uint256[] calldata tokenIds) internal pure returns (bool) {
+        for (uint256 i = 1; i < tokenIds.length; ++i) {
+            // the first check makes sure the addition can't overflow
+            if (tokenIds[i - 1] >= tokenIds[i] || tokenIds[i] != tokenIds[i - 1] + 1) return false;
+        }
+        return true;
     }
 
     /// @notice internal function to get a token's own uri by reference (0 = mint uri, i = own entry i - 1)
@@ -906,9 +985,14 @@ contract ERC7160TL is
 
     /// @notice internal function to check that msg.sender can add metadata
     function _checkMetadataAdder() internal view {
-        if (msg.sender != owner() && !hasRole(ADMIN_ROLE, msg.sender) && !hasRole(APPROVED_MINT_CONTRACT, msg.sender)) {
+        if (!_isOwnerOrAdmin() && !hasRole(APPROVED_MINT_CONTRACT, msg.sender)) {
             revert NotOwnerAdminOrMintContract();
         }
+    }
+
+    /// @notice internal function to check if msg.sender is the owner or an admin
+    function _isOwnerOrAdmin() internal view returns (bool) {
+        return msg.sender == owner() || hasRole(ADMIN_ROLE, msg.sender);
     }
 
     /// @notice Function to check if a token exists

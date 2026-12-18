@@ -12,7 +12,7 @@ abstract contract ERC7160TLGasBase is Test {
     using Strings for uint256;
 
     ERC7160TL c;
-    uint256 internal CAP; // MAX_TOKEN_URIS == MAX_SHARED_URIS
+    uint256 internal CAP; // MAX_TOKEN_URIS == MAX_COLLECTION_URIS == MAX_TOKEN_GROUP_URIS
 
     function _ar(uint256 i) internal pure returns (string memory) {
         // 38 chars + 5 digit counter = 43 char tx id
@@ -36,6 +36,11 @@ abstract contract ERC7160TLGasBase is Test {
     function _ids(uint256 a) internal pure returns (uint256[] memory ids) {
         ids = new uint256[](1);
         ids[0] = a;
+    }
+
+    function _one(string memory a) internal pure returns (string[] memory s) {
+        s = new string[](1);
+        s[0] = a;
     }
 
     function _measureTokenURIs(string memory label) internal {
@@ -111,7 +116,7 @@ contract ERC7160TLGasOwnCap is ERC7160TLGasBase {
     }
 }
 
-/// @dev CAP shared ALL folder entries (appendId -> string concat per uri)
+/// @dev CAP shared ALL folder entries (uri/tokenId -> string concat per uri)
 contract ERC7160TLGasFolderCap is ERC7160TLGasBase {
     function setUp() public {
         _deploy();
@@ -121,7 +126,7 @@ contract ERC7160TLGasFolderCap is ERC7160TLGasBase {
     }
 
     function test_gas_folderCap_tokenURIs() public {
-        _measureTokenURIs("folder cap (CAP ALL appendId)");
+        _measureTokenURIs("folder cap (CAP ALL uri/tokenId)");
     }
 
     function test_gas_folderCap_tokenURI_float() public {
@@ -138,9 +143,9 @@ contract ERC7160TLGasSetMiss is ERC7160TLGasBase {
         ids[0] = 3;
         ids[1] = 2; // not consecutive ascending -> SET
         for (uint256 i = 0; i < CAP; i++) {
-            c.addTokenUris(ids, _ar(i));
+            c.addFolderUri(ids, _ar(i));
         }
-        c.addTokenUris(_ids(1), _ar(5000)); // one own entry before... (added last, so float scan stops immediately)
+        c.addTokenUris(1, _one(_ar(5000))); // one own entry (added last, so float scan stops immediately)
     }
 
     function test_gas_setMiss_tokenURIs() public {
@@ -154,6 +159,30 @@ contract ERC7160TLGasSetMiss is ERC7160TLGasBase {
     }
 }
 
+/// @dev worst case with both shared caps full: CAP ALL entries + CAP SET entries that don't cover token 1
+contract ERC7160TLGasBothSharedCaps is ERC7160TLGasBase {
+    function setUp() public {
+        _deploy();
+        uint256[] memory ids = new uint256[](2);
+        ids[0] = 3;
+        ids[1] = 2;
+        for (uint256 i = 0; i < CAP; i++) {
+            c.addTokenUris(_one(_ar(10_000 + i)));
+            c.addFolderUri(ids, _ar(i));
+        }
+    }
+
+    function test_gas_bothSharedCaps_tokenURIs() public {
+        _measureTokenURIs("CAP ALL + CAP SET misses");
+    }
+
+    function test_gas_bothSharedCaps_pinTokenURI_last() public {
+        uint256 g = gasleft();
+        c.pinTokenURI(1, CAP);
+        emit log_named_uint("CAP ALL + CAP SET misses pinTokenURI(last index) gas", g - gasleft());
+    }
+}
+
 /// @dev worst case float scan: token 1 has no own entries, CAP SET entries not covering it
 contract ERC7160TLGasSetMissFloat is ERC7160TLGasBase {
     function setUp() public {
@@ -162,7 +191,7 @@ contract ERC7160TLGasSetMissFloat is ERC7160TLGasBase {
         ids[0] = 3;
         ids[1] = 2;
         for (uint256 i = 0; i < CAP; i++) {
-            c.addTokenUris(ids, _ar(i));
+            c.addFolderUri(ids, _ar(i));
         }
         c.setUnpinnedFloatState(true);
     }
@@ -211,6 +240,32 @@ contract ERC7160TLGasWrites is ERC7160TLGasBase {
         _log("addTokenUris 100 consecutive ids (RANGE) gas", g);
     }
 
+    function test_gas_write_range100_approvedMintContract() public {
+        address[] memory minters = new address[](1);
+        minters[0] = address(0xBEEF);
+        c.setApprovedMintContracts(minters, true);
+        uint256[] memory ids = new uint256[](100);
+        for (uint256 i = 0; i < 100; i++) {
+            ids[i] = 4 + i;
+        }
+        string memory uri = _ar(3);
+        vm.prank(address(0xBEEF));
+        uint256 g = gasleft();
+        c.addTokenUris(ids, uri);
+        _log("addTokenUris 100 consecutive ids from mint contract (own entries) gas", g);
+    }
+
+    function test_gas_write_scattered100() public {
+        uint256[] memory ids = new uint256[](100);
+        for (uint256 i = 0; i < 100; i++) {
+            ids[i] = 4 + i * 4;
+        }
+        string memory uri = _ar(3);
+        uint256 g = gasleft();
+        c.addTokenUris(ids, uri);
+        _log("addTokenUris 100 scattered ids (own entries) gas", g);
+    }
+
     function test_gas_write_set100() public {
         uint256[] memory ids = new uint256[](100);
         for (uint256 i = 0; i < 100; i++) {
@@ -218,8 +273,8 @@ contract ERC7160TLGasWrites is ERC7160TLGasBase {
         }
         string memory uri = _ar(3);
         uint256 g = gasleft();
-        c.addTokenUris(ids, uri);
-        _log("addTokenUris 100 scattered ids (SET) gas", g);
+        c.addFolderUri(ids, uri);
+        _log("addFolderUri 100 scattered ids (SET) gas", g);
     }
 
     function test_gas_write_all() public {
